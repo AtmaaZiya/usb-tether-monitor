@@ -80,22 +80,24 @@ class TetherUsageReader(context: Context) {
     }
 
     @Suppress("DEPRECATION") // allNetworks VPN arkasındaki fiziksel ağı bulmak için güvenli yedek
-    private fun detectUnderlyingNonVpnTransport(cm: ConnectivityManager): UpstreamTransport? = try {
-        var hasCellular = false
-        for (net in cm.allNetworks) {
-            val caps = cm.getNetworkCapabilities(net) ?: continue
-            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue
-            if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue
-            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
-                return UpstreamTransport.WIFI
+    private fun detectUnderlyingNonVpnTransport(cm: ConnectivityManager): UpstreamTransport? {
+        return try {
+            var hasCellular = false
+            for (net in cm.allNetworks) {
+                val caps = cm.getNetworkCapabilities(net) ?: continue
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue
+                if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                    return UpstreamTransport.WIFI
+                }
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) {
+                    hasCellular = true
+                }
             }
-            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) {
-                hasCellular = true
-            }
+            if (hasCellular) UpstreamTransport.MOBILE else null
+        } catch (_: Throwable) {
+            null
         }
-        if (hasCellular) UpstreamTransport.MOBILE else null
-    } catch (_: Throwable) {
-        null
     }
 
     fun primaryNetworkStatsSource(transport: UpstreamTransport): UsageSource = when (transport) {

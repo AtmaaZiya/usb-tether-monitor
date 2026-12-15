@@ -41,20 +41,22 @@ object Permissions {
     /** Android 16+ promotion settings action (Settings.ACTION_APP_NOTIFICATION_PROMOTION_SETTINGS). */
     private const val ACTION_PROMOTION_SETTINGS = "android.settings.APP_NOTIFICATION_PROMOTION_SETTINGS"
 
-    fun hasUsageAccess(c: Context): Boolean = try {
-        val aom = c.getSystemService(AppOpsManager::class.java) ?: return false
-        val mode = aom.unsafeCheckOpNoThrow(
-            AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), c.packageName
-        )
-        if (mode == AppOpsManager.MODE_DEFAULT) {
-            c.checkSelfPermission(Manifest.permission.PACKAGE_USAGE_STATS) ==
-                PackageManager.PERMISSION_GRANTED
-        } else {
-            mode == AppOpsManager.MODE_ALLOWED
+    fun hasUsageAccess(c: Context): Boolean {
+        return try {
+            val aom = c.getSystemService(AppOpsManager::class.java) ?: return false
+            val mode = aom.unsafeCheckOpNoThrow(
+                AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), c.packageName
+            )
+            if (mode == AppOpsManager.MODE_DEFAULT) {
+                c.checkSelfPermission(Manifest.permission.PACKAGE_USAGE_STATS) ==
+                    PackageManager.PERMISSION_GRANTED
+            } else {
+                mode == AppOpsManager.MODE_ALLOWED
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "Usage access check failed", t)
+            false
         }
-    } catch (t: Throwable) {
-        Log.w(TAG, "Usage access check failed", t)
-        false
     }
 
     fun hasNotificationPermission(c: Context): Boolean = try {
@@ -88,11 +90,13 @@ object Permissions {
         }
     }
 
-    fun isBatteryUnrestricted(c: Context): Boolean = try {
-        val pm = c.getSystemService(PowerManager::class.java) ?: return false
-        pm.isIgnoringBatteryOptimizations(c.packageName)
-    } catch (_: Throwable) {
-        false
+    fun isBatteryUnrestricted(c: Context): Boolean {
+        return try {
+            val pm = c.getSystemService(PowerManager::class.java) ?: return false
+            pm.isIgnoringBatteryOptimizations(c.packageName)
+        } catch (_: Throwable) {
+            false
+        }
     }
 
     // ---------- Ayar sayfaları ----------
