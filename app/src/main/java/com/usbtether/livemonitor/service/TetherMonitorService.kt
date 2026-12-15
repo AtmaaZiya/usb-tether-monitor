@@ -8,6 +8,9 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.os.IBinder
 import android.os.SystemClock
 import android.util.Log
@@ -17,6 +20,7 @@ import com.usbtether.livemonitor.core.Prefs
 import com.usbtether.livemonitor.core.TAG
 import com.usbtether.livemonitor.core.TetherState
 import com.usbtether.livemonitor.core.TetherUsageReader
+import com.usbtether.livemonitor.core.UpstreamTransport
 import com.usbtether.livemonitor.core.UsageSource
 import com.usbtether.livemonitor.core.registerSystemReceiver
 import com.usbtether.livemonitor.core.unregisterSafely
@@ -30,35 +34,45 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
 
 /**
  * Yalnızca USB Tethering aktifken yaşayan foreground service.
  *
- *  - Başlangıçta TYPE_MOBILE UID_TETHERING toplamını baseline olarak kaydeder.
- *  - 60 sn'de bir okuyup "Oturum Harcaması"nı bildirime yazar (arada hiçbir iş yapmaz).
- *  - TETHER_STATE_CHANGED / USB_STATE / POWER_DISCONNECTED yayınlarında tethering kapandıysa
- *    stopForeground(STOP_FOREGROUND_REMOVE) + stopSelf() ile kendini anında kapatır.
- *  - ACTION_TEST: tethering olmadan 15 sn'lik simüle Live Update gösterir.
+ *  - Aktif internet kaynağını (Mobil / Wi-Fi) algılayıp uygun UID_TETHERING / Interface / TrafficStats
+ *    sayacını baseline olarak kaydeder.
+ *  - Oturum sırasında Mobil ↔ Wi-Fi geçişi olursa harcanan veriyi sıfırlamadan carryBytes
+ *    üzerine ekleyerek yeni kaynakla devam eder ve bildirim başlığını anında günceller.
+ *  - 60 sn'de bir okuma yapar (arada hiçbir iş yapmaz).
+ *  - Tethering kapandığında veya kablo çıkarıldığında stopForeground(STOP_FOREGROUND_REMOVE) +
+ *    stopSelf() ile kendini anında kapatır.
  */
 class TetherMonitorService : Service() {
 
     private enum class Mode { IDLE, LIVE, TEST }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val measureMutex = Mutex()
+
     private var mode = Mode.IDLE
     private var workJob: Job? = null
     private var recheckJob: Job? = null
+    private var transportRefreshJob: Job? = null
     private var receiversRegistered = false
+    private var networkCallbackRegistered = false
 
     @Volatile private var session: Prefs.Session? = null
     private var liveStartMs: Long = 0L
     private var testStartMs: Long = 0L
+    private var testTransport: UpstreamTransport = UpstreamTransport.MOBILE
     private var lastUsed: Long? = null
 
     private lateinit var reader: TetherUsageReader
     private var nm: NotificationManager? = null
+    private var cm: ConnectivityManager? = null
 
     // Tethering veya USB fonksiyonu değiştiğinde kısa doğrulamayla kapanışı yakala
     private val stateReceiver = object : BroadcastReceiver() {
@@ -76,10 +90,32 @@ class TetherMonitorService : Service() {
         }
     }
 
+    // Yalnızca gerçek Mobil ↔ Wi-Fi geçişinde tetiklenir (Wi-Fi sinyal/RSSI değişimlerinde uyanmaz)
+    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+            if (mode != Mode.LIVE) return
+            val current = session?.transport ?: return
+            val detected = when {
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> UpstreamTransport.WIFI
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> UpstreamTransport.MOBILE
+                else -> return
+            }
+            if (detected != current) {
+                scheduleTransportRefresh()
+            }
+        }
+
+        override fun onLost(network: Network) {
+            if (mode != Mode.LIVE || session == null) return
+            scheduleTransportRefresh()
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         reader = TetherUsageReader(applicationContext)
         nm = getSystemService(NotificationManager::class.java)
+        cm = getSystemService(ConnectivityManager::class.java)
         LiveNotification.ensureChannel(this)
     }
 
@@ -91,14 +127,21 @@ class TetherMonitorService : Service() {
                 // Yalnızca startService ile (uygulama ön plandayken) gönderilir
                 when (mode) {
                     Mode.LIVE -> {
+                        val s = session
                         val model = currentLiveModel()
                         notifySafe(model)
-                        publish(model, session?.source)
+                        publish(model, s?.source)
                         START_STICKY
                     }
                     Mode.TEST -> {
                         val quota = Prefs.quotaBytes(this)
-                        val model = LiveNotification.Model(testStartMs, lastUsed ?: 0L, quota, isTest = true)
+                        val model = LiveNotification.Model(
+                            sessionStartMs = testStartMs,
+                            usedBytes = lastUsed ?: 0L,
+                            quotaBytes = quota,
+                            transport = testTransport,
+                            isTest = true,
+                        )
                         notifySafe(model)
                         publish(model, null)
                         START_NOT_STICKY
@@ -142,10 +185,17 @@ class TetherMonitorService : Service() {
         }
         workJob?.cancel() // test çalışıyorsa iptal
         recheckJob?.cancel()
+        transportRefreshJob?.cancel()
 
         val now = System.currentTimeMillis()
+        val initialTransport = reader.detectUpstreamTransport()
         liveStartMs = now
-        val placeholder = LiveNotification.Model(now, null, Prefs.quotaBytes(this))
+        val placeholder = LiveNotification.Model(
+            sessionStartMs = now,
+            usedBytes = null,
+            quotaBytes = Prefs.quotaBytes(this),
+            transport = initialTransport,
+        )
         if (!startForegroundSafe(placeholder)) {
             stopSelfSafely()
             return
@@ -165,9 +215,14 @@ class TetherMonitorService : Service() {
                 shutdown()
                 return@launch
             }
-            val opened = withContext(Dispatchers.IO) { openSession(snap) }
-            session = opened
-            liveStartMs = opened.startMs
+            measureMutex.withLock {
+                val opened = withContext(Dispatchers.IO) { openSession(snap) }
+                session = opened
+                liveStartMs = opened.startMs
+                if (opened.lastUsedBytes > 0L) {
+                    lastUsed = opened.lastUsedBytes
+                }
+            }
 
             while (isActive && mode == Mode.LIVE) {
                 refresh()
@@ -185,7 +240,7 @@ class TetherMonitorService : Service() {
     }
 
     /**
-     * Süreç öldürülüp yeniden başladıysa kayıtlı baseline'ı korur; cihaz yeniden başlatıldıysa
+     * Süreç öldürülüp yeniden başladıysa kayıtlı oturumu korur; cihaz yeniden başlatıldıysa
      * (bootMs farkı > 5 saniye) yeni oturum başlatır.
      */
     private fun openSession(snap: TetherState.Snapshot): Prefs.Session {
@@ -201,8 +256,9 @@ class TetherMonitorService : Service() {
                 }
                 Log.i(
                     TAG,
-                    "Restoring session from ${restored.startMs} " +
-                        "(bootDiff=${bootDiffMs}ms, source=${restored.source})"
+                    "Restoring session from ${restored.startMs} (bootDiff=${bootDiffMs}ms, " +
+                        "transport=${restored.transport}, source=${restored.source}, " +
+                        "carry=${restored.carryBytes}B, lastUsed=${restored.lastUsedBytes}B)"
                 )
                 return restored
             }
@@ -214,11 +270,15 @@ class TetherMonitorService : Service() {
 
         val start = System.currentTimeMillis()
         val windowStart = start - TetherUsageReader.STATS_WINDOW_LEAD_MS
-        val baseline = reader.readBest(windowStart, snap.interfaces)
+        val transport = reader.detectUpstreamTransport()
+        val baseline = reader.readBest(transport, windowStart, snap.interfaces)
         val s = Prefs.Session(
             startMs = start,
             bootMs = bootMs,
             windowStartMs = windowStart,
+            transport = transport,
+            carryBytes = 0L,
+            lastUsedBytes = 0L,
             baselineBytes = baseline?.bytes ?: 0L,
             source = baseline?.source,
             interfaces = snap.interfaces,
@@ -227,40 +287,90 @@ class TetherMonitorService : Service() {
         Prefs.saveSession(this, s)
         Log.i(
             TAG,
-            "New session started: baseline=${s.baselineBytes} source=${s.source} " +
-                "nsZeroAtStart=${s.nsZeroAtStart}"
+            "New session started: transport=${s.transport} baseline=${s.baselineBytes} " +
+                "source=${s.source} nsZeroAtStart=${s.nsZeroAtStart}"
         )
         return s
     }
 
     private suspend fun refresh() {
-        val s = session ?: return
-        val used = withContext(Dispatchers.IO) { measure(s) }
-        if (used != null) lastUsed = maxOf(lastUsed ?: 0L, used) // sayaç geri gitmesin
-        val latestSession = session
-        val model = currentLiveModel()
-        notifySafe(model)
-        publish(model, latestSession?.source)
+        measureMutex.withLock {
+            if (mode != Mode.LIVE) return
+            val s = session ?: return
+            val used = withContext(Dispatchers.IO) { measure(s) }
+            if (used != null) {
+                val monotonic = maxOf(lastUsed ?: 0L, used)
+                lastUsed = monotonic
+                val cur = session
+                if (cur != null && monotonic > cur.lastUsedBytes) {
+                    val updated = cur.copy(lastUsedBytes = monotonic)
+                    session = updated
+                    withContext(Dispatchers.IO) {
+                        Prefs.saveSession(this@TetherMonitorService, updated)
+                    }
+                }
+            }
+            val latestSession = session
+            val model = currentLiveModel()
+            notifySafe(model)
+            publish(model, latestSession?.source)
+        }
     }
 
-    /** IO thread'de çalışır. */
+    /** IO thread'de ve [measureMutex] altında çalışır. */
     private fun measure(s: Prefs.Session): Long? {
-        // Oturum başında Usage Access açıkken NetworkStats 0 döndüyse (7 günde hiç tethering yoktu)
-        // ve artık > 0 bayt yazıldıysa kesin NETWORK_STATS kaynağına (baseline=0) yükselt.
-        if (s.nsZeroAtStart && s.source != UsageSource.NETWORK_STATS) {
-            val promotedNs = reader.read(UsageSource.NETWORK_STATS, s.windowStartMs, s.interfaces)
+        val activeTransport = reader.detectUpstreamTransport(fallback = s.transport)
+
+        // 1) Mobil <-> Wi-Fi geçişi olduysa önceki segmentin harcamasını carryBytes'a kilitle,
+        //    yeni ağ türü için taze baseline alıp sıfırlamadan üstüne eklemeye devam et.
+        if (activeTransport != s.transport) {
+            val prevSegmentDelta = s.source
+                ?.let { reader.read(it, s.windowStartMs, s.interfaces) }
+                ?.let { (it - s.baselineBytes).coerceAtLeast(0L) }
+                ?: 0L
+            val lockedCarry = maxOf(
+                lastUsed ?: 0L,
+                s.lastUsedBytes,
+                s.carryBytes + prevSegmentDelta,
+            )
+            val nextSample = reader.readBest(activeTransport, s.windowStartMs, s.interfaces)
+            val switched = s.copy(
+                transport = activeTransport,
+                carryBytes = lockedCarry,
+                lastUsedBytes = lockedCarry,
+                baselineBytes = nextSample?.bytes ?: 0L,
+                source = nextSample?.source,
+                // İlk segmentten çıkıldığı için geriye dönük 0-baseline yükseltmesi kapatılır
+                nsZeroAtStart = false,
+            )
+            session = switched
+            Prefs.saveSession(this, switched)
+            Log.i(
+                TAG,
+                "Upstream switched ${s.transport} -> $activeTransport: " +
+                    "carry=${lockedCarry}B, newSource=${switched.source}, " +
+                    "newBaseline=${switched.baselineBytes}B"
+            )
+            return lockedCarry
+        }
+
+        // 2) İlk segmentin (carryBytes == 0) başında Usage Access açıkken NetworkStats 0 döndüyse
+        //    ve artık > 0 bayt yazıldıysa kesin NETWORK_STATS kaynağına (baseline=0) yükselt.
+        val primaryNs = reader.primaryNetworkStatsSource(s.transport)
+        if (s.carryBytes == 0L && s.nsZeroAtStart && s.source != primaryNs) {
+            val promotedNs = reader.read(primaryNs, s.windowStartMs, s.interfaces)
             if (promotedNs != null && promotedNs > 0L) {
                 val upgraded = s.copy(
                     baselineBytes = 0L,
-                    source = UsageSource.NETWORK_STATS,
+                    source = primaryNs,
                     nsZeroAtStart = false,
                 )
                 session = upgraded
                 Prefs.saveSession(this, upgraded)
                 Log.d(
                     TAG,
-                    "NetworkStats became non-zero ($promotedNs B) -> promoted from " +
-                        "${s.source} to ${UsageSource.NETWORK_STATS}"
+                    "NetworkStats(${s.transport}) became non-zero ($promotedNs B) -> " +
+                        "promoted from ${s.source} to $primaryNs"
                 )
                 return promotedNs
             }
@@ -268,31 +378,37 @@ class TetherMonitorService : Service() {
 
         val source = s.source
         if (source == null) {
-            // Başlangıçta hiçbir kaynak okunamadıysa şimdi yeniden dene.
-            val first = reader.readBest(s.windowStartMs, s.interfaces) ?: return null
+            // Segment başında hiçbir kaynak okunamadıysa şimdi yeniden dene.
+            val first = reader.readBest(s.transport, s.windowStartMs, s.interfaces) ?: return null
             val upgraded = s.copy(
                 baselineBytes = first.bytes,
                 source = first.source,
-                nsZeroAtStart = first.networkStatsReturnedZero,
+                nsZeroAtStart = s.carryBytes == 0L && first.networkStatsReturnedZero,
             )
             session = upgraded
             Prefs.saveSession(this, upgraded)
-            return 0L
+            return s.carryBytes
         }
 
         val current = reader.read(source, s.windowStartMs, s.interfaces)
         if (current != null) {
-            val delta = (current - s.baselineBytes).coerceAtLeast(0L)
-            Log.d(TAG, "Measured from $source: sessionUsed=${delta}B (raw=${current}B)")
-            return delta
+            val segmentDelta = (current - s.baselineBytes).coerceAtLeast(0L)
+            val totalUsed = s.carryBytes + segmentDelta
+            Log.d(
+                TAG,
+                "Measured (${s.transport} / $source): total=${totalUsed}B " +
+                    "(carry=${s.carryBytes}B + delta=${segmentDelta}B, raw=${current}B)"
+            )
+            return totalUsed
         }
 
-        // Birincil kaynak oturum ortasında 0/hata döndürdüyse yedeğe geç, mevcut harcamayı koru.
-        val fallback = reader.readBest(s.windowStartMs, s.interfaces) ?: return null
-        val preservedUsed = lastUsed ?: 0L
-        val adjustedBaseline = (fallback.bytes - preservedUsed).coerceAtLeast(0L)
+        // 3) Aktif kaynak oturum ortasında hata döndürdüyse yedeğe geç, mevcut harcamayı carry'ye al.
+        val fallback = reader.readBest(s.transport, s.windowStartMs, s.interfaces) ?: return null
+        val lockedCarry = maxOf(lastUsed ?: 0L, s.lastUsedBytes, s.carryBytes)
         val switched = s.copy(
-            baselineBytes = adjustedBaseline,
+            carryBytes = lockedCarry,
+            lastUsedBytes = lockedCarry,
+            baselineBytes = fallback.bytes,
             source = fallback.source,
             nsZeroAtStart = false,
         )
@@ -301,9 +417,9 @@ class TetherMonitorService : Service() {
         Log.d(
             TAG,
             "Source $source failed mid-session -> switched to fallback ${fallback.source} " +
-                "(preserved=${preservedUsed}B)"
+                "(carry=${lockedCarry}B)"
         )
-        return preservedUsed
+        return lockedCarry
     }
 
     private fun currentLiveModel(): LiveNotification.Model {
@@ -312,8 +428,19 @@ class TetherMonitorService : Service() {
             sessionStartMs = s?.startMs ?: liveStartMs.takeIf { it > 0L } ?: System.currentTimeMillis(),
             usedBytes = lastUsed,
             quotaBytes = Prefs.quotaBytes(this),
-            approximate = s?.source == UsageSource.TRAFFIC_STATS_APPROX,
+            approximate = s?.source?.approximate == true,
+            transport = s?.transport ?: reader.detectUpstreamTransport(),
         )
+    }
+
+    private fun scheduleTransportRefresh() {
+        transportRefreshJob?.cancel()
+        transportRefreshJob = scope.launch {
+            delay(TRANSPORT_SWITCH_DEBOUNCE_MS)
+            if (mode == Mode.LIVE) {
+                refresh()
+            }
+        }
     }
 
     private fun scheduleStateRecheck(delayMs: Long) {
@@ -336,13 +463,21 @@ class TetherMonitorService : Service() {
     private fun startTest() {
         workJob?.cancel()
         recheckJob?.cancel()
+        transportRefreshJob?.cancel()
         unregisterReceivers()
 
         val start = System.currentTimeMillis()
         testStartMs = start
+        testTransport = reader.detectUpstreamTransport()
         lastUsed = 0L
         val quota = Prefs.quotaBytes(this)
-        val first = LiveNotification.Model(start, 0L, quota, isTest = true)
+        val first = LiveNotification.Model(
+            sessionStartMs = start,
+            usedBytes = 0L,
+            quotaBytes = quota,
+            transport = testTransport,
+            isTest = true,
+        )
         if (!startForegroundSafe(first)) {
             stopSelfSafely()
             return
@@ -356,10 +491,17 @@ class TetherMonitorService : Service() {
                 delay(TEST_TICK_MS)
                 if (mode != Mode.TEST) return@launch
                 val currentQuota = Prefs.quotaBytes(this@TetherMonitorService)
+                testTransport = reader.detectUpstreamTransport(fallback = testTransport)
                 // 0 -> kotanın %95'i: yeşil / turuncu / kırmızı segmentlerin hepsi görünür
                 val simulated = (currentQuota * TEST_PEAK_FRACTION * i / ticks).toLong()
                 lastUsed = simulated
-                val model = LiveNotification.Model(start, simulated, currentQuota, isTest = true)
+                val model = LiveNotification.Model(
+                    sessionStartMs = start,
+                    usedBytes = simulated,
+                    quotaBytes = currentQuota,
+                    transport = testTransport,
+                    isTest = true,
+                )
                 notifySafe(model)
                 publish(model, null)
             }
@@ -398,34 +540,51 @@ class TetherMonitorService : Service() {
                 usedBytes = model.usedBytes,
                 quotaBytes = model.quotaBytes,
                 approximate = model.approximate,
+                transport = model.transport,
                 source = source,
             )
         )
     }
 
     private fun registerReceivers() {
-        if (receiversRegistered) return
-        try {
-            registerSystemReceiver(stateReceiver, TetherState.systemBroadcastFilter())
-            registerSystemReceiver(powerReceiver, IntentFilter(Intent.ACTION_POWER_DISCONNECTED))
-            receiversRegistered = true
-        } catch (t: Throwable) {
-            // Receiver olmasa da 60 sn'lik döngü tethering kapanışını yakalar.
-            Log.w(TAG, "Receiver registration failed", t)
+        if (!receiversRegistered) {
+            try {
+                registerSystemReceiver(stateReceiver, TetherState.systemBroadcastFilter())
+                registerSystemReceiver(powerReceiver, IntentFilter(Intent.ACTION_POWER_DISCONNECTED))
+                receiversRegistered = true
+            } catch (t: Throwable) {
+                // Receiver olmasa da 60 sn'lik döngü tethering kapanışını yakalar.
+                Log.w(TAG, "Receiver registration failed", t)
+            }
+        }
+        if (!networkCallbackRegistered) {
+            try {
+                cm?.registerDefaultNetworkCallback(networkCallback)
+                networkCallbackRegistered = true
+            } catch (t: Throwable) {
+                Log.w(TAG, "DefaultNetworkCallback registration failed", t)
+            }
         }
     }
 
     private fun unregisterReceivers() {
-        if (!receiversRegistered) return
-        unregisterSafely(stateReceiver)
-        unregisterSafely(powerReceiver)
-        receiversRegistered = false
+        if (receiversRegistered) {
+            unregisterSafely(stateReceiver)
+            unregisterSafely(powerReceiver)
+            receiversRegistered = false
+        }
+        if (networkCallbackRegistered) {
+            runCatching { cm?.unregisterNetworkCallback(networkCallback) }
+            networkCallbackRegistered = false
+        }
     }
 
     /** Tamamen kapan: bildirim anında kalkar, servis durur, izleyici yeniden kurulur. */
     private fun shutdown() {
         val wasLive = mode == Mode.LIVE
         mode = Mode.IDLE
+        transportRefreshJob?.cancel()
+        transportRefreshJob = null
         recheckJob?.cancel()
         recheckJob = null
         workJob?.cancel()
@@ -454,6 +613,7 @@ class TetherMonitorService : Service() {
     }
 
     override fun onDestroy() {
+        transportRefreshJob?.cancel()
         recheckJob?.cancel()
         unregisterReceivers()
         scope.cancel()
@@ -470,6 +630,7 @@ class TetherMonitorService : Service() {
         private const val UPDATE_INTERVAL_MS = 60_000L
         private const val STATE_RECHECK_DELAY_MS = 600L
         private const val POWER_RECHECK_DELAY_MS = 1_500L
+        private const val TRANSPORT_SWITCH_DEBOUNCE_MS = 1_000L
         private const val REBOOT_TOLERANCE_MS = 5_000L
         private const val TEST_DURATION_MS = 15_000L
         private const val TEST_TICK_MS = 1_000L

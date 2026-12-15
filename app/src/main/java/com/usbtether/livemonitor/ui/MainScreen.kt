@@ -178,9 +178,14 @@ private fun Header(tetherActive: Boolean, session: MonitorState.Session?) {
         )
         Spacer(Modifier.height(8.dp))
         val (label, color) = when {
-            session?.isTest == true -> "Test modu çalışıyor" to WarnAmber
-            tetherActive -> "USB Tethering: Aktif" to OkGreen
-            else -> "USB Tethering: Kapalı (servis uykuda)" to MaterialTheme.colorScheme.onSurfaceVariant
+            session?.isTest == true ->
+                "Test modu çalışıyor (${session.transport.shortLabel})" to WarnAmber
+            tetherActive && session != null ->
+                "USB Tethering: Aktif (${session.transport.shortLabel})" to OkGreen
+            tetherActive ->
+                "USB Tethering: Aktif" to OkGreen
+            else ->
+                "USB Tethering: Kapalı (servis uykuda)" to MaterialTheme.colorScheme.onSurfaceVariant
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
             Box(
@@ -218,7 +223,13 @@ private fun LiveSessionCard(session: MonitorState.Session) {
         else -> OkGreen
     }
 
-    SectionCard(title = if (session.isTest) "Test Oturumu (simülasyon)" else "Canlı Oturum") {
+    val cardTitle = if (session.isTest) {
+        "Test Oturumu (${session.transport.shortLabel})"
+    } else {
+        "Canlı Oturum • ${session.transport.shortLabel}"
+    }
+
+    SectionCard(title = cardTitle) {
         Text(
             text = if (used == null) {
                 "Ölçülüyor…"
@@ -249,7 +260,7 @@ private fun LiveSessionCard(session: MonitorState.Session) {
         if (session.approximate) {
             Spacer(Modifier.height(8.dp))
             Text(
-                "Yedek kaynak (TrafficStats) aktif: telefonun kendi mobil trafiği de dahildir.",
+                "Yedek kaynak (TrafficStats) aktif: telefonun kendi ${session.transport.shortLabel} trafiği de dahildir.",
                 style = MaterialTheme.typography.bodySmall,
                 color = WarnAmber,
             )
@@ -270,7 +281,7 @@ private fun PermissionCard(
     SectionCard(title = "İzin Durumu") {
         PermissionRow(
             title = "Kullanım Erişimi",
-            description = "Mobil UID_TETHERING verisini kesin okumak için gerekli.",
+            description = "Mobil ve Wi-Fi UID_TETHERING verisini kesin okumak için gerekli.",
             granted = perms.usageAccess,
             onAction = onUsageAccess,
         )

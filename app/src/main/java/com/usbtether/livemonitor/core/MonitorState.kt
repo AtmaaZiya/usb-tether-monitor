@@ -13,6 +13,7 @@ object MonitorState {
         val usedBytes: Long?, // null → henüz ölçülemedi
         val quotaBytes: Long,
         val approximate: Boolean,
+        val transport: UpstreamTransport = UpstreamTransport.MOBILE,
         val source: UsageSource? = null,
     )
 

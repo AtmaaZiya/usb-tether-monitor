@@ -15,6 +15,7 @@ import androidx.annotation.RequiresApi
 import com.usbtether.livemonitor.R
 import com.usbtether.livemonitor.core.DataFormat
 import com.usbtether.livemonitor.core.TAG
+import com.usbtether.livemonitor.core.UpstreamTransport
 import com.usbtether.livemonitor.service.TetherMonitorService
 import com.usbtether.livemonitor.ui.MainActivity
 
@@ -27,17 +28,22 @@ import com.usbtether.livemonitor.ui.MainActivity
  *  - Stil: Notification.ProgressStyle (custom RemoteViews YOK)
  *  - setColorized(false) (colorized=true promotion'ı engeller)
  *  - Grup özeti (setGroupSummary) YOK
- *  - Kanal önemi IMPORTANCE_DEFAULT (sessiz; IMPORTANCE_MIN promotion'ı engeller,
- *    IMPORTANCE_LOW ise One UI'da "Sessiz bildirimler" altına düşüp status bar çipini gizleyebilir)
+ *  - Kanal ID: tether_live_v2, önem: IMPORTANCE_DEFAULT (sessiz ve titreşimsiz; yeni kurulumlarda
+ *    elle "Uyarı" moduna almaya gerek kalmadan doğrudan promote edilir)
  */
 object LiveNotification {
 
-    const val CHANNEL_ID = "tether_live"
+    const val CHANNEL_ID = "tether_live_v2"
+    private const val LEGACY_CHANNEL_ID = "tether_live"
+
     const val NOTIFICATION_ID = 4201
     const val PROMPT_NOTIFICATION_ID = 4202
 
     /** Notification.EXTRA_REQUEST_PROMOTED_ONGOING (compileSdk 36.0 uyumluluğu için sabit anahtar). */
     private const val EXTRA_REQUEST_PROMOTED_ONGOING = "android.requestPromotedOngoing"
+
+    /** One UI 9 Now Bar'da başlık ile chronometer sayacının birbirine yapışmasını önleyen boşluk. */
+    private const val CHRONOMETER_TITLE_PAD = "\u00A0\u00A0"
 
     private const val PROGRESS_MAX = 1000
     private val COLOR_OK = Color.parseColor("#34C759")
@@ -50,12 +56,14 @@ object LiveNotification {
         val usedBytes: Long?, // null → henüz ölçülemedi
         val quotaBytes: Long,
         val approximate: Boolean = false,
+        val transport: UpstreamTransport = UpstreamTransport.MOBILE,
         val isTest: Boolean = false,
     )
 
     fun ensureChannel(context: Context) {
         try {
             val nm = context.getSystemService(NotificationManager::class.java) ?: return
+            runCatching { nm.deleteNotificationChannel(LEGACY_CHANNEL_ID) }
             val channel = NotificationChannel(
                 CHANNEL_ID,
                 context.getString(R.string.channel_live_name),
@@ -94,14 +102,14 @@ object LiveNotification {
         val approx = if (model.approximate) "≈" else ""
         val elapsed = (System.currentTimeMillis() - model.sessionStartMs).coerceAtLeast(0L)
         val durationText = DataFormat.duration(elapsed)
+        val srcLabel = model.transport.shortLabel // "Mobil" veya "Wi-Fi"
 
         val title = when {
-            model.isTest -> "Test • USB Tethering"
-            overQuota -> "USB Tethering • Kota aşıldı"
-            else -> "USB Tethering aktif"
+            model.isTest -> "Test • USB Tethering ($srcLabel)$CHRONOMETER_TITLE_PAD"
+            overQuota -> "USB Tethering ($srcLabel) • Kota aşıldı$CHRONOMETER_TITLE_PAD"
+            else -> "USB Tethering ($srcLabel)$CHRONOMETER_TITLE_PAD"
         }
-        // Now Bar ve genişletilmiş kartta subText gizlenebildiği için net veri ve oturum süresi
-        // doğrudan bildirim gövdesinde (contentText) birlikte gösterilir.
+        // Gövdede net veri, kota yüzdesi ve "• Süre: X dk" metni korunur.
         val text = if (used == null) {
             "Süre: $durationText • Veri ölçülüyor…"
         } else {
