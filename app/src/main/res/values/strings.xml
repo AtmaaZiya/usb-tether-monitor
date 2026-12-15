@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">USB Tether Monitor</string>
+    <string name="channel_live_name">Canlı Tethering Takibi</string>
+    <string name="channel_live_desc">USB Tethering oturumu boyunca harcanan veriyi canlı gösterir.</string>
+</resources>

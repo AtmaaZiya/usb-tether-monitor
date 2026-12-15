@@ -1,0 +1,79 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <!-- Bildirimler -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Android 16+ / 17 Live Updates (promoted ongoing notifications) -->
+    <uses-permission android:name="android.permission.POST_PROMOTED_NOTIFICATIONS" />
+
+    <!-- NetworkStatsManager ile UID_TETHERING verisini okumak için (Kullanım Erişimi) -->
+    <uses-permission
+        android:name="android.permission.PACKAGE_USAGE_STATS"
+        tools:ignore="ProtectedPermissions" />
+
+    <!-- Foreground service (Android 14+ tip zorunlu). connectedDevice tipi için
+         CHANGE_NETWORK_STATE ön koşul izinlerinden biridir (normal izin, otomatik verilir). -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+    <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+
+    <!-- NetworkInterface.getNetworkInterfaces() çağrısının aid_inet soket grubuna erişip
+         SocketException (EACCES) fırlatmaması için zorunlu; uygulama dış ağ isteği yapmaz. -->
+    <uses-permission android:name="android.permission.INTERNET" />
+
+    <!-- Kalıcı (persisted) JobScheduler işi ve yeniden başlatma sonrası kurulum -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+
+    <!-- Arka planda (Job içinden) FGS başlatabilmek için "Kısıtlamasız pil" isteği -->
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+
+    <application
+        android:name=".TetherMonitorApp"
+        android:allowBackup="false"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher"
+        android:label="@string/app_name"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.TetherMonitor"
+        tools:targetApi="36">
+
+        <!-- Samsung One UI Now Bar / Ongoing Activity desteği bildirimi -->
+        <meta-data
+            android:name="com.samsung.android.support.ongoing_activity"
+            android:value="true" />
+
+        <activity
+            android:name=".ui.MainActivity"
+            android:exported="true"
+            android:launchMode="singleTop">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- Sadece USB tethering aktifken çalışan servis -->
+        <service
+            android:name=".service.TetherMonitorService"
+            android:exported="false"
+            android:foregroundServiceType="connectedDevice" />
+
+        <!-- Şarj (USB kablosu) takılınca sistem tarafından uyandırılan, sıfır maliyetli tetikleyici -->
+        <service
+            android:name=".watcher.TetherWatchJob"
+            android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
+
+        <!-- Yalnızca sistem yayınları (BOOT_COMPLETED, MY_PACKAGE_REPLACED) dinlendiği için exported=false -->
+        <receiver
+            android:name=".watcher.SystemEventReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
+    </application>
+</manifest>
